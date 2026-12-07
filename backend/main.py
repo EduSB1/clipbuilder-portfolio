@@ -6,6 +6,7 @@ import json
 import logging
 import logging.handlers
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -57,9 +58,9 @@ from app.admin.router import router as admin_router
 from app.admin.usage_logger import log_ai_usage_background
 from app.auth.deps import (
     CurrentAuthorizedUser,
-    get_current_user_jwt,
+    RequireGemini,
+    get_current_authorized_user,
 )
-from app.auth.store import get_user_by_id
 from app.auth.webhook import router as clerk_webhook_router
 from app.billing.router import router as billing_router
 from app.core.constants import (
@@ -68,7 +69,6 @@ from app.core.constants import (
     DEFAULT_FRAME_COUNT,
     DEFAULT_GEMINI_CLIP_SECONDS,
     DEFAULT_GEMINI_PROXY_HEIGHT,
-    DEFAULT_MAX_DATA_FILES,
     DEFAULT_MAX_VIDEO_MB,
     FRAME_EXTRACTION_WINDOW_SECONDS,
     GEMINI_POLL_INTERVAL_SECONDS,
@@ -86,12 +86,12 @@ from app.core.constants import (
     MIN_CLIP_DURATION_SECONDS,
     MIN_FRAME_SCALE_HEIGHT,
     TIMESTAMP_ANALYSIS_WINDOW_SECONDS,
-    UPLOAD_CHUNK_SIZE_KB,
     VIDEO_ENCODE_CRF,
     WHISPER_SAMPLE_RATE_HZ,
     YTDLP_DEFAULT_TIMEOUT_SECONDS,
 )
 from app.database import get_db
+from app.services import video_store
 from app.tools.router import router as tools_router
 
 try:
@@ -382,6 +382,7 @@ async def _lifespan(app: FastAPI):
             UserGroup,
             UserGroupMember,
             UserPermission,
+            VideoAsset,
         )
         from app.database import Base, SessionLocal, engine
         from app.services.run_migrations import run_migrations
@@ -424,7 +425,16 @@ async def _lifespan(app: FastAPI):
 
 from app.core.limiter import limiter
 
-app = FastAPI(title="ClipBuilder", lifespan=_lifespan)
+# API docs are off unless CLIPBUILDER_API_DOCS=true (docker-compose.dev.yml):
+# the schema maps every route and parameter for whoever asks.
+_docs_enabled = bool(getattr(_app_settings, "api_docs_enabled", False))
+app = FastAPI(
+    title="ClipBuilder",
+    lifespan=_lifespan,
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url="/redoc" if _docs_enabled else None,
+    openapi_url="/openapi.json" if _docs_enabled else None,
+)
 app.state.limiter = limiter
 app.add_middleware(SlowAPIMiddleware)
 
@@ -518,55 +528,113 @@ DATA_DIR = Path(
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 logger.info("config: CLIPBUILDER_DATA_DIR=%s", DATA_DIR)
 
-# Maximum number of video files to keep in DATA_DIR (oldest files are removed when exceeded)
-MAX_DATA_FILES = _env_int("CLIPBUILDER_MAX_DATA_FILES", DEFAULT_MAX_DATA_FILES)
-logger.info("config: CLIPBUILDER_MAX_DATA_FILES=%s", MAX_DATA_FILES)
+# ── Retention of uploaded videos ──────────────────────────────────────────
+# Videos are working material, not storage: each one is kept for a limited
+# time and each user keeps only their newest few. This replaced a global
+# "5 files on the whole server" rule, under which six simultaneous uploads
+# deleted someone else's video in the middle of their editing session.
+VIDEO_RETENTION_HOURS = _env_int("CLIPBUILDER_VIDEO_RETENTION_HOURS", 24)
+MAX_VIDEOS_PER_USER = _env_int("CLIPBUILDER_MAX_VIDEOS_PER_USER", 5)
+logger.info(
+    "config: CLIPBUILDER_VIDEO_RETENTION_HOURS=%s CLIPBUILDER_MAX_VIDEOS_PER_USER=%s",
+    VIDEO_RETENTION_HOURS,
+    MAX_VIDEOS_PER_USER,
+)
+
+# Chunked uploads: an upload that stops receiving parts for this long is
+# abandoned and its .part files are removed.
+UPLOAD_PART_MAX_AGE_SECONDS = 3600
+# Upper bound on X-Total-Chunks. The frontend sends 25 MB chunks, so this
+# covers far more than the size limit; it exists so that one request cannot
+# make the server loop over millions of chunk indexes.
+MAX_UPLOAD_CHUNKS = 4096
 
 _videos_lock = threading.Lock()
 _videos: dict[str, VideoEntry] = {}
+# upload_id -> (owner user id, time of the last part); guarded by _videos_lock.
+_uploads: dict[str, tuple[str, float]] = {}
 
 
-def _cleanup_old_files() -> None:
-    """Remove oldest video files from DATA_DIR if count exceeds MAX_DATA_FILES.
+def _cleanup_videos() -> None:
+    """Apply the retention policy and drop abandoned upload parts.
 
-    Files are sorted by modification time and the oldest ones are deleted
-    until only MAX_DATA_FILES remain.
+    Blocking (database and filesystem): call it through ``_run_blocking``
+    from async code.
     """
     try:
-        # Get all video files in DATA_DIR
-        video_files = [
-            f
-            for f in DATA_DIR.iterdir()
-            if f.is_file()
-            and f.name.startswith("video_")
-            and f.suffix.lower() in {".mp4", ".mkv"}
-        ]
-
-        if len(video_files) <= MAX_DATA_FILES:
-            return
-
-        # Sort by modification time (oldest first)
-        video_files.sort(key=lambda f: f.stat().st_mtime)
-
-        # Remove oldest files until we're at the limit
-        files_to_remove = len(video_files) - MAX_DATA_FILES
-        for i in range(files_to_remove):
-            file_to_delete = video_files[i]
-            try:
-                # Also remove from in-memory cache
-                video_id = file_to_delete.stem.replace("video_", "")
-                with _videos_lock:
-                    if video_id in _videos:
-                        del _videos[video_id]
-
-                file_to_delete.unlink()
-                logger.info("cleanup: removed old video file %s", file_to_delete.name)
-            except Exception as exc:
-                logger.warning(
-                    "cleanup: failed to remove %s: %s", file_to_delete.name, exc
-                )
+        expired = video_store.videos_to_expire(VIDEO_RETENTION_HOURS, MAX_VIDEOS_PER_USER)
     except Exception as exc:
-        logger.warning("cleanup: failed to clean old files: %s", exc)
+        logger.warning("cleanup: could not read video retention data: %s", exc)
+        return
+
+    for video_id, file_name in expired:
+        with _videos_lock:
+            _videos.pop(video_id, None)
+        try:
+            (DATA_DIR / file_name).unlink(missing_ok=True)
+            logger.info("cleanup: removed expired video %s", file_name)
+        except OSError as exc:
+            logger.warning("cleanup: failed to remove %s: %s", file_name, exc)
+    video_store.forget_videos([video_id for video_id, _ in expired])
+
+    now = time.time()
+    known = video_store.known_video_ids()
+    for path in DATA_DIR.iterdir():
+        try:
+            age = now - path.stat().st_mtime
+            if path.name.startswith("upload_") and path.suffix == ".part":
+                stale = age > UPLOAD_PART_MAX_AGE_SECONDS
+            elif path.name.startswith("video_") and path.suffix.lower() in {".mp4", ".mkv"}:
+                # Files nobody owns (from before ownership existed, or left by
+                # a crash) follow the same age limit.
+                stale = path.stem.removeprefix("video_") not in known and (
+                    age > VIDEO_RETENTION_HOURS * 3600
+                )
+            else:
+                continue
+            if stale:
+                path.unlink(missing_ok=True)
+                logger.info("cleanup: removed stale file %s", path.name)
+        except OSError:
+            continue
+
+    with _videos_lock:
+        for upload_id, (_, last_part_at) in list(_uploads.items()):
+            if now - last_part_at > UPLOAD_PART_MAX_AGE_SECONDS:
+                del _uploads[upload_id]
+
+
+# YouTube imports: each one may try up to ten download strategies of up to
+# ten minutes, holding a worker thread the whole time.
+_YOUTUBE_DOWNLOAD_SLOTS = threading.BoundedSemaphore(
+    max(1, _env_int("CLIPBUILDER_YOUTUBE_CONCURRENCY", 2))
+)
+# user id -> imports in progress; guarded by _videos_lock.
+_youtube_active: dict[str, int] = {}
+
+
+def _release_youtube_slot(user_id: str) -> None:
+    with _videos_lock:
+        remaining = _youtube_active.get(user_id, 0) - 1
+        if remaining > 0:
+            _youtube_active[user_id] = remaining
+        else:
+            _youtube_active.pop(user_id, None)
+
+
+def _get_owned_entry(video_id: str, user: dict[str, Any]) -> VideoEntry:
+    """Return the video if *user* owns it.
+
+    Someone else's video gets the same 404 as a missing one, so ids cannot
+    be probed.
+    """
+    if video_store.get_owner(video_id) != user.get("id"):
+        raise HTTPException(status_code=404, detail="Vídeo não encontrado")
+    with _videos_lock:
+        entry = _videos.get(video_id) or _restore_video_entry_if_missing(video_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Vídeo não encontrado")
+    return entry
 
 
 def _restore_video_entry_if_missing(video_id: str) -> VideoEntry | None:
@@ -609,173 +677,72 @@ def _mask_key(key: str) -> str:
     return f"{key[:4]}...{key[-4:]}"
 
 
-def _get_user_from_authorization(authorization: str | None) -> dict | None:
-    """Extract user from Authorization header without raising exceptions.
+def _debit_user_credits(user: dict[str, Any], endpoint: str) -> str | None:
+    """Debit the credit cost of *endpoint* from the authenticated *user*.
 
-    Lookup strategy:
-      1. Try get_user_by_id(sub) — works when Clerk sync mapped sub → local UUID.
-      2. Fallback: try get_user_by_clerk_id(_clerk_id) — works when sync
-         failed but the user already exists in DB with the given clerk_id.
-
-    NOTE: Auto-sync (creating new DB records on the fly) has been intentionally
-    removed. A user MUST exist in the local DB to be granted access. This prevents
-    deleted/excluded users from regaining access by re-logging with Clerk.
-    Account status is enforced: deleted or inactive users are blocked here.
+    Thin wrapper over :func:`app.billing.service.charge_endpoint`: admins are
+    exempt (returns ``None``) and there is no anonymous path, because every
+    route that calls this requires an authenticated user dependency.
     """
-    if not authorization or not isinstance(authorization, str):
-        return None
-    raw = authorization.strip()
-    if not raw.lower().startswith("bearer "):
-        return None
-    token = raw[7:].strip()
-    if not token:
-        return None
-    try:
-        from app.auth.store import get_user_by_clerk_id
+    from app.billing.service import charge_endpoint
 
-        payload = get_current_user_jwt(authorization)
-        sub = payload.get("sub", "")
-        clerk_id = payload.get("_clerk_id", "")
-
-        # 1. Primary lookup — by local UUID (set by sync step)
-        user = get_user_by_id(sub) if sub else None
-
-        # 2. Fallback — by clerk_id field
-        if not user and clerk_id:
-            user = get_user_by_clerk_id(clerk_id)
-
-        # Also try sub directly as clerk_id when it looks like one (starts with 'user_')
-        if not user and sub and sub.startswith("user_"):
-            user = get_user_by_clerk_id(sub)
-
-        if not user:
-            return None
-
-        # Enforce account status — deleted or inactive users are denied
-        if user.get("deleted_at") is not None or not user.get("is_active", True):
-            logger.warning(
-                "_get_user_from_authorization: blocked inactive/deleted user id=%s",
-                user.get("id"),
-            )
-            return None
-
-        return user
-    except Exception:
-        return None
+    return charge_endpoint(user, endpoint)
 
 
-def _check_ai_permission(authorization: str | None, provider: str) -> None:
-    """Check if user has permission to use the specified AI provider.
+# Export permissions per output format (UserPermission.can_export_*). The
+# frontend already hid the buttons; the backend did not check, so a direct
+# request exported in any format.
+_EXPORT_PERMISSIONS = {
+    "docx": "can_export_docx",
+    "pdf": "can_export_pdf",
+    "html": "can_export_html",
+    "markdown": "can_export_md",
+}
 
-    Args:
-        authorization: Authorization header value
-        provider: One of 'gemini'
 
-    Raises:
-        HTTPException: 403 if user doesn't have permission
-    """
-    user = _get_user_from_authorization(authorization)
-    if not user:
-        # If no user found, allow (legacy behavior for unauthenticated endpoints)
+def _require_export_permission(user: dict[str, Any], fmt: str) -> None:
+    """403 unless *user* may export in *fmt*. Admins and plain text are always allowed."""
+    key = _EXPORT_PERMISSIONS.get(fmt)
+    if key is None or user.get("role") == "admin":
         return
-
-    permissions = user.get("permissions", {})
-    permission_key = f"can_use_{provider}"
-
-    if not permissions.get(permission_key, True):
-        provider_names = {"gemini": "Gemini"}
-        provider_name = provider_names.get(provider, provider)
+    if not (user.get("permissions") or {}).get(key, False):
         raise HTTPException(
             status_code=403,
-            detail=f"Você não tem permissão para usar o {provider_name}. "
-            "Entre em contato com o administrador.",
+            detail=f"Você não tem permissão para exportar em {fmt.upper()}.",
         )
 
 
-def _debit_user_credits(authorization: str | None, endpoint: str) -> str | None:
-    """Verify and debit credits for an AI endpoint call.
+def _allowed_gemini_models() -> set[str]:
+    extra = os.getenv("CLIPBUILDER_ALLOWED_GEMINI_MODELS", "")
+    return {
+        DEFAULT_GEMINI_MODEL,
+        "models/gemini-2.5-flash",  # the frontend's default
+        *(m.strip() for m in extra.split(",") if m.strip()),
+    }
 
-    Admins are exempt from credit requirements. If the user cannot be
-    identified (e.g. unauthenticated legacy request), the call is allowed
-    without debiting (graceful degradation).
 
-    Args:
-        authorization: The raw ``Authorization`` header value.
-        endpoint: The endpoint path string (e.g. ``"/smart-text"``).
+def _resolve_model(requested: str | None, user: dict[str, Any]) -> str:
+    """Model for an AI call made on behalf of *user*.
 
-    Returns:
-        The local ``user_id`` if credits were debited, or ``None`` if the
-        user could not be resolved (no debit occurred).
-
-    Raises:
-        HTTPException: 402 if the user has insufficient credits.
+    Credits cost the same whatever the model, so a regular user picking an
+    expensive model would spend the server's AI budget at the cheap price.
+    Admins may choose freely; anyone else gets the default when asking for
+    a model outside the allowlist (CLIPBUILDER_ALLOWED_GEMINI_MODELS).
     """
-    from app.billing.costs import get_credit_cost
-    from app.billing.service import debit_credits
-    from app.database import SessionLocal
-
-    user = _get_user_from_authorization(authorization)
-    if not user:
-        # Cannot identify user — allow the request (legacy / unauthenticated)
-        return None
-
-    # Admins are exempt from credit billing
-    if user.get("role") == "admin":
-        return user.get("id")
-
-    user_id = user.get("id", "")
-    if not user_id:
-        return None
-
-    cost = get_credit_cost(endpoint)
-
-    with SessionLocal() as db:
-        debit_credits(db, user_id=user_id, amount=cost, endpoint=endpoint)
-
-    return user_id
+    model = (requested or "").strip() or DEFAULT_GEMINI_MODEL
+    if user.get("role") == "admin" or model in _allowed_gemini_models():
+        return model
+    logger.warning("model %r not allowed for user %s; using default", model, user.get("id"))
+    return DEFAULT_GEMINI_MODEL
 
 
 def _refund_user_credits(
     user_id: str | None, endpoint: str, amount: int | None = None
 ) -> None:
-    """Refund credits after an AI call failure.
+    """Refund credits debited by :func:`_debit_user_credits` after a failure."""
+    from app.billing.service import refund_endpoint
 
-    Called in except blocks when the AI provider fails *after* credits were
-    already debited.  Silently does nothing if ``user_id`` is ``None`` or
-    the user is an admin.
-
-    Args:
-        user_id: The local user UUID returned by :func:`_debit_user_credits`.
-        endpoint: The endpoint path (for audit logging).
-        amount: Override refund amount. If ``None``, uses the endpoint's cost.
-    """
-    if not user_id:
-        return
-
-    from app.billing.costs import get_credit_cost
-    from app.billing.service import refund_credits
-    from app.database import SessionLocal
-
-    # Check if admin (admins were never debited)
-    user = get_user_by_id(user_id)
-    if user and user.get("role") == "admin":
-        return
-
-    refund_amount = amount if amount is not None else get_credit_cost(endpoint)
-
-    try:
-        with SessionLocal() as db:
-            refund_credits(db, user_id=user_id, amount=refund_amount, endpoint=endpoint)
-        logger.info(
-            "Refunded %d credits to user %s (endpoint=%s)",
-            refund_amount,
-            user_id,
-            endpoint,
-        )
-    except Exception as exc:
-        logger.error(
-            "Failed to refund credits for user %s: %s", user_id, exc, exc_info=True
-        )
+    refund_endpoint(user_id, endpoint, amount)
 
 
 def _get_api_key(header_key: str | None = None) -> str:
@@ -877,7 +844,10 @@ def _is_supported_youtube_url(url: str) -> bool:
         return False
     if parsed.scheme not in {"http", "https"}:
         return False
-    host = (parsed.netloc or "").lower()
+    # hostname, not netloc: netloc also carries user:password@ and :port.
+    host = (parsed.hostname or "").lower()
+    if parsed.username or parsed.password:
+        return False
     if host.startswith("www."):
         host = host[4:]
     return host in {"youtube.com", "m.youtube.com", "youtu.be"} or host.endswith(
@@ -889,6 +859,10 @@ def _ytdlp_cmd() -> list[str]:
     # Prefer binary if available, otherwise fall back to python module.
     base = ["yt-dlp"] if shutil.which("yt-dlp") else [sys.executable, "-m", "yt_dlp"]
     return base + [
+        # Only the YouTube extractor: without this, any URL that reached
+        # yt-dlp could be fetched by its generic extractor (SSRF).
+        "--use-extractors",
+        "youtube",
         "--no-playlist",
         "--no-warnings",
         "--max-filesize",
@@ -996,6 +970,27 @@ def _ytdlp_android_client_args() -> list[str]:
         "--extractor-args",
         "youtube:player_client=android",
     ]
+
+
+_URL_CREDENTIALS_RE = re.compile(r"(\w+://)[^/\s:@]+:[^/\s@]+@")
+
+
+def _redact_url_credentials(text: str) -> str:
+    """Mask user:password@ in any URL inside *text* (yt-dlp errors echo the proxy)."""
+    return _URL_CREDENTIALS_RE.sub(r"\1***@", text)
+
+
+def _redact_ytdlp_cmd(cmd: list[str]) -> list[str]:
+    """Copy of *cmd* safe for logs: proxy credentials are masked."""
+    redacted = list(cmd)
+    for i, arg in enumerate(redacted[:-1]):
+        if arg == "--proxy":
+            parsed = urlparse(redacted[i + 1])
+            if parsed.username or parsed.password:
+                host = parsed.hostname or ""
+                port = f":{parsed.port}" if parsed.port else ""
+                redacted[i + 1] = f"{parsed.scheme}://***@{host}{port}"
+    return redacted
 
 
 def _ytdlp_proxy_args() -> list[str]:
@@ -1201,8 +1196,9 @@ def _download_youtube_video(*, url: str, out_path: Path) -> None:
             except Exception:
                 pass
 
-        cmd = base_cmd[:-1] + extra_args + [base_cmd[-1]]  # insert before url
-        logger.info("yt-dlp strategy=%s cmd=%s", label, cmd)
+        # "--" ends the options: the URL can never be read as a flag.
+        cmd = base_cmd[:-1] + extra_args + ["--", base_cmd[-1]]
+        logger.info("yt-dlp strategy=%s cmd=%s", label, _redact_ytdlp_cmd(cmd))
         proc = _run_ytdlp(cmd)
 
         if proc.returncode == 0:
@@ -1211,7 +1207,9 @@ def _download_youtube_video(*, url: str, out_path: Path) -> None:
 
         stderr = (proc.stderr or "").strip()
         stdout = (proc.stdout or "").strip()
-        last_tail = "\n".join((stderr.splitlines() + stdout.splitlines())[-20:]).strip()
+        last_tail = _redact_url_credentials(
+            "\n".join((stderr.splitlines() + stdout.splitlines())[-20:]).strip()
+        )
         logger.warning(
             "yt-dlp strategy=%s failed (rc=%d): %s", label, proc.returncode, last_tail
         )
@@ -1863,7 +1861,7 @@ def auth_me(user: CurrentAuthorizedUser) -> dict:
     return user
 
 
-@app.get("/ai-keys-status")
+@app.get("/ai-keys-status", dependencies=[Depends(get_current_authorized_user)])
 async def ai_keys_status():
     """Retorna quais chaves de IA estão configuradas no servidor (via .env)."""
     return {
@@ -1874,6 +1872,7 @@ async def ai_keys_status():
 
 @app.post("/test-api-keys")
 async def test_api_keys(
+    user: RequireGemini,
     x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
         x_google_api_key: str | None = Header(default=None, alias="X-Google-Api-Key"),
     ):
@@ -1901,175 +1900,144 @@ async def test_api_keys(
     return result
 
 
-@app.post("/videos")
-async def upload_video(
-    video: UploadFile = File(...),
-    x_google_api_key: str | None = Header(default=None, alias="X-Google-Api-Key"),
-):
-    filename = (video.filename or "").strip()
-    ext = Path(filename).suffix.lower()
-    content_type = (video.content_type or "").lower().strip()
+_UPLOAD_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
-    content_type_to_ext = {
-        "video/mp4": ".mp4",
-        "video/x-matroska": ".mkv",
-        "application/x-matroska": ".mkv",
-    }
 
-    if ext == "" and content_type in content_type_to_ext:
-        ext = content_type_to_ext[content_type]
-
-    if ext not in {".mp4", ".mkv"}:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Formato inválido. Use .mp4 ou .mkv (filename='{filename}', content_type='{content_type}')",
-        )
-
-    video_id = uuid.uuid4().hex
-    target_path = DATA_DIR / f"video_{video_id}{ext}"
-
+def _uploaded_parts_size(upload_id: str, skip_index: int) -> int:
+    """Total size of the parts already on disk for *upload_id* (blocking)."""
     total = 0
+    for part in DATA_DIR.glob(f"upload_{upload_id}_*.part"):
+        if part.name != f"upload_{upload_id}_{skip_index}.part":
+            total += part.stat().st_size
+    return total
+
+
+def _merge_upload_if_complete(
+    upload_id: str, total_chunks: int, ext: str
+) -> tuple[str, Path] | None:
+    """Join the parts into a video once all of them arrived (blocking).
+
+    Returns (video_id, path) of the merged file, or None while parts are
+    still missing.
+    """
+    parts = [DATA_DIR / f"upload_{upload_id}_{i}.part" for i in range(total_chunks)]
+    if not all(part.exists() for part in parts):
+        return None
+    video_id = uuid.uuid4().hex
+    final_path = DATA_DIR / f"video_{video_id}{ext}"
     try:
-        with target_path.open("wb") as f:
-            while True:
-                chunk = await video.read(UPLOAD_CHUNK_SIZE_KB * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_VIDEO_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=(
-                            f"Vídeo muito grande (limite atual: {MAX_VIDEO_MB} MB). "
-                            "Ajuste CLIPBUILDER_MAX_VIDEO_BYTES no backend/.env."
-                        ),
-                    )
-                f.write(chunk)
-    except OSError as exc:
-        if getattr(exc, "errno", None) == ENOSPC:
-            logger.error(
-                "disk full while saving upload to %s", target_path, exc_info=True
-            )
-            raise HTTPException(
-                status_code=507,
-                detail=(
-                    "Sem espaço em disco para salvar o vídeo. "
-                    "Ajuste CLIPBUILDER_DATA_DIR para um caminho com espaço suficiente."
-                ),
-            ) from exc
-        logger.error("os error while saving upload to %s", target_path, exc_info=True)
+        with final_path.open("wb") as out:
+            for part in parts:
+                with part.open("rb") as src:
+                    shutil.copyfileobj(src, out, 1024 * 1024)
+    except Exception:
+        final_path.unlink(missing_ok=True)
         raise
-    finally:
-        try:
-            await video.close()
-        except Exception:
-            pass
+    for part in parts:
+        part.unlink(missing_ok=True)
+    return video_id, final_path
 
-    # For very large videos, we keep the original locally and only send a short clip to Gemini on demand.
-    with _videos_lock:
-        _videos[video_id] = VideoEntry(path=target_path, status="ready")
 
-    # Cleanup old files to stay within MAX_DATA_FILES limit
-    _cleanup_old_files()
-
-    return {"video_id": video_id, "status": "ready"}
+def _too_large() -> HTTPException:
+    return HTTPException(
+        status_code=413,
+        detail=(
+            f"Vídeo muito grande (limite atual: {MAX_VIDEO_MB} MB). "
+            "Ajuste CLIPBUILDER_MAX_VIDEO_BYTES no backend/.env."
+        ),
+    )
 
 
 @app.post("/videos/raw")
 async def upload_video_raw(
     request: Request,
+    user: CurrentAuthorizedUser,
     x_filename: str | None = Header(default=None, alias="X-Filename"),
     x_google_api_key: str | None = Header(default=None, alias="X-Google-Api-Key"),
     x_upload_id: str | None = Header(default=None, alias="X-Upload-Id"),
     x_chunk_index: str | None = Header(default=None, alias="X-Chunk-Index"),
     x_total_chunks: str | None = Header(default=None, alias="X-Total-Chunks"),
 ):
+    """Receive a video as a raw body, whole or in sequential chunks.
+
+    A chunked upload sends X-Upload-Id (a UUID), X-Chunk-Index and
+    X-Total-Chunks. Chunk 0 comes first and charges the upload; the upload
+    then belongs to that user, and parts from anyone else are refused.
+    """
     is_chunked = (
         x_upload_id is not None
         and x_chunk_index is not None
         and x_total_chunks is not None
     )
 
-    _billing_user_id = None
+    upload_id = ""
+    chunk_index = total_chunks = 0
     if is_chunked:
-        import re
-        if not re.match(r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$", x_upload_id, re.IGNORECASE):
+        upload_id = x_upload_id.strip().lower()
+        if not _UPLOAD_ID_RE.fullmatch(upload_id):
             raise HTTPException(status_code=400, detail="Invalid X-Upload-Id format")
         try:
             chunk_index = int(x_chunk_index)
             total_chunks = int(x_total_chunks)
         except ValueError:
             raise HTTPException(status_code=400, detail="X-Chunk-Index and X-Total-Chunks must be integers") from None
-        
         if chunk_index < 0 or total_chunks <= 0 or chunk_index >= total_chunks:
             raise HTTPException(status_code=400, detail="Invalid chunk range parameters")
-        
-        # Only debit on first chunk
-        if chunk_index == 0:
-            _billing_user_id = _debit_user_credits(
-                request.headers.get("authorization"), "/videos/raw"
-            )
-    else:
-        # Standard raw upload, debit user credits
-        _billing_user_id = _debit_user_credits(
-            request.headers.get("authorization"), "/videos/raw"
-        )
+        if total_chunks > MAX_UPLOAD_CHUNKS:
+            raise HTTPException(status_code=400, detail="Upload dividido em partes demais")
 
+    # Validate before charging: a rejected request must not cost credits, and
+    # a debit followed by a refund would only add noise to the ledger.
     filename = (x_filename or "video.mp4").strip()
     ext = Path(filename).suffix.lower()
     if ext not in {".mp4", ".mkv"}:
-        # Refund credits if error occurs
-        if _billing_user_id:
-            _refund_user_credits(_billing_user_id, "/videos/raw")
         raise HTTPException(
             status_code=400, detail="Formato inválido. Use .mp4 ou .mkv"
         )
 
     if is_chunked:
-        chunk_target_path = DATA_DIR / f"upload_{x_upload_id}_{chunk_index}.part"
-        target_path = chunk_target_path
+        with _videos_lock:
+            current = _uploads.get(upload_id)
+            if current and current[0] != user["id"]:
+                raise HTTPException(status_code=409, detail="Upload pertence a outro usuário")
+            if chunk_index > 0 and not current:
+                raise HTTPException(
+                    status_code=409, detail="Upload desconhecido ou expirado. Envie o vídeo de novo."
+                )
+            _uploads[upload_id] = (user["id"], time.time())
+
+    # Chunked uploads are charged once, on the first chunk.
+    _billing_user_id = None
+    if not is_chunked or chunk_index == 0:
+        _billing_user_id = _debit_user_credits(user, "/videos/raw")
+
+    if is_chunked:
+        target_path = DATA_DIR / f"upload_{upload_id}_{chunk_index}.part"
+        previous_size = await _run_blocking(_uploaded_parts_size, upload_id, chunk_index)
     else:
         video_id = uuid.uuid4().hex
         target_path = DATA_DIR / f"video_{video_id}{ext}"
+        previous_size = 0
 
     total = 0
     try:
-        previous_size = 0
-        if is_chunked:
-            for idx in range(chunk_index):
-                part_path = DATA_DIR / f"upload_{x_upload_id}_{idx}.part"
-                if part_path.exists():
-                    previous_size += part_path.stat().st_size
-            if previous_size > MAX_VIDEO_BYTES:
-                raise HTTPException(
-                    status_code=413,
-                    detail=(
-                        f"Vídeo muito grande (limite atual: {MAX_VIDEO_MB} MB). "
-                        "Ajuste CLIPBUILDER_MAX_VIDEO_BYTES no backend/.env."
-                    ),
-                )
-
+        if previous_size > MAX_VIDEO_BYTES:
+            raise _too_large()
         with target_path.open("wb") as f:
             async for chunk in request.stream():
                 if not chunk:
                     continue
                 total += len(chunk)
                 if (previous_size + total) > MAX_VIDEO_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=(
-                            f"Vídeo muito grande (limite atual: {MAX_VIDEO_MB} MB). "
-                            "Ajuste CLIPBUILDER_MAX_VIDEO_BYTES no backend/.env."
-                        ),
-                    )
+                    raise _too_large()
                 f.write(chunk)
     except HTTPException:
-        if _billing_user_id:
-            _refund_user_credits(_billing_user_id, "/videos/raw")
+        _refund_user_credits(_billing_user_id, "/videos/raw")
+        target_path.unlink(missing_ok=True)
         raise
     except OSError as exc:
-        if _billing_user_id:
-            _refund_user_credits(_billing_user_id, "/videos/raw")
+        _refund_user_credits(_billing_user_id, "/videos/raw")
+        target_path.unlink(missing_ok=True)
         if getattr(exc, "errno", None) == ENOSPC:
             logger.error(
                 "disk full while saving raw upload to %s", target_path, exc_info=True
@@ -2086,84 +2054,58 @@ async def upload_video_raw(
         )
         raise
     except Exception as exc:
-        if _billing_user_id:
-            _refund_user_credits(_billing_user_id, "/videos/raw")
+        _refund_user_credits(_billing_user_id, "/videos/raw")
+        target_path.unlink(missing_ok=True)
         logger.warning("raw upload stream failed: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=400, detail="Falha ao ler o upload (conexão interrompida?)"
         ) from exc
 
-    if is_chunked:
-        # Check if all chunks have been received
-        all_parts_exist = True
-        for idx in range(total_chunks):
-            if idx == chunk_index:
-                continue
-            part_path = DATA_DIR / f"upload_{x_upload_id}_{idx}.part"
-            if not part_path.exists():
-                all_parts_exist = False
-                break
-        
-        if all_parts_exist:
-            final_video_id = uuid.uuid4().hex
-            final_target_path = DATA_DIR / f"video_{final_video_id}{ext}"
-            
-            try:
-                with final_target_path.open("wb") as outfile:
-                    for idx in range(total_chunks):
-                        part_path = chunk_target_path if idx == chunk_index else DATA_DIR / f"upload_{x_upload_id}_{idx}.part"
-                        with part_path.open("rb") as infile:
-                            while True:
-                                data = infile.read(64 * 1024)
-                                if not data:
-                                    break
-                                outfile.write(data)
-                
-                # Cleanup part files
-                for idx in range(total_chunks):
-                    part_path = DATA_DIR / f"upload_{x_upload_id}_{idx}.part"
-                    try:
-                        part_path.unlink(missing_ok=True)
-                    except Exception as e:
-                        logger.warning("Failed to delete chunk part file %s: %s", part_path, e)
-            except Exception as exc:
-                if final_target_path.exists():
-                    final_target_path.unlink(missing_ok=True)
-                if _billing_user_id:
-                    _refund_user_credits(_billing_user_id, "/videos/raw")
-                logger.error("Failed to merge chunk parts for upload %s: %s", x_upload_id, exc, exc_info=True)
-                raise HTTPException(
-                    status_code=500, detail="Falha ao juntar as partes do upload"
-                ) from exc
-            
-            with _videos_lock:
-                _videos[final_video_id] = VideoEntry(path=final_target_path, status="ready")
-
-            _cleanup_old_files()
-            return {"video_id": final_video_id, "status": "ready"}
-        else:
-            return {"status": "uploading", "chunk_index": chunk_index}
-    else:
+    if not is_chunked:
+        video_store.register_video(video_id, user["id"], target_path.name)
         with _videos_lock:
             _videos[video_id] = VideoEntry(path=target_path, status="ready")
-
-        _cleanup_old_files()
+        await _run_blocking(_cleanup_videos)
         return {"video_id": video_id, "status": "ready"}
+
+    try:
+        merged = await _run_blocking(_merge_upload_if_complete, upload_id, total_chunks, ext)
+    except Exception as exc:
+        # The charge was made on chunk 0, in another request: refund the
+        # owner directly (admins were never charged).
+        _refund_user_credits(None if user.get("role") == "admin" else user["id"], "/videos/raw")
+        logger.error("Failed to merge chunk parts for upload %s: %s", upload_id, exc, exc_info=True)
+        raise HTTPException(
+            status_code=500, detail="Falha ao juntar as partes do upload"
+        ) from exc
+    if merged is None:
+        return {"status": "uploading", "chunk_index": chunk_index}
+
+    final_video_id, final_path = merged
+    video_store.register_video(final_video_id, user["id"], final_path.name)
+    with _videos_lock:
+        _videos[final_video_id] = VideoEntry(path=final_path, status="ready")
+        _uploads.pop(upload_id, None)
+    await _run_blocking(_cleanup_videos)
+    return {"video_id": final_video_id, "status": "ready"}
 
 
 @app.get("/videos/{video_id}/status")
-def video_status(video_id: str):
-    with _videos_lock:
-        entry = _videos.get(video_id)
-        if not entry:
-            entry = _restore_video_entry_if_missing(video_id)
-        if not entry:
-            raise HTTPException(status_code=404, detail="Vídeo não encontrado")
-        return {"status": entry.status, "error": entry.error}
+def video_status(video_id: str, user: CurrentAuthorizedUser):
+    entry = _get_owned_entry(video_id, user)
+    payload: dict[str, Any] = {"status": entry.status, "error": entry.error}
+    if entry.status == "ready":
+        # The <video> element cannot send the Authorization header: it gets a
+        # short-lived URL signed for this video and its owner instead.
+        token = video_store.sign_file_token(video_id, user["id"])
+        payload["file_url"] = f"/videos/{video_id}/file?token={token}"
+    return payload
 
 
 @app.get("/videos/{video_id}/file")
-def video_file(video_id: str):
+def video_file(video_id: str, token: str = ""):
+    if not video_store.verify_file_token(video_id, token):
+        raise HTTPException(status_code=404, detail="Vídeo não encontrado")
     with _videos_lock:
         entry = _videos.get(video_id)
         if not entry:
@@ -2192,13 +2134,9 @@ def video_file(video_id: str):
 async def upload_youtube(
     background_tasks: BackgroundTasks,
     request: Request,
+    user: CurrentAuthorizedUser,
     x_google_api_key: str | None = Header(default=None, alias="X-Google-Api-Key"),
 ):
-    # ── Credit debit (before processing) ──
-    _billing_user_id = _debit_user_credits(
-        request.headers.get("authorization"), "/videos/youtube"
-    )
-
     # Expect JSON: {"url": "https://..."}
     try:
         payload = await request.json()
@@ -2221,40 +2159,63 @@ async def upload_youtube(
     # does not require the Gemini key.  The key will be validated later when
     # the user actually requests AI processing (e.g. /smart-text).
 
+    # One import at a time per user, checked before charging.
+    with _videos_lock:
+        if _youtube_active.get(user["id"], 0) >= 1:
+            raise HTTPException(
+                status_code=429,
+                detail="Já existe uma importação do YouTube em andamento. Aguarde ela terminar.",
+            )
+        _youtube_active[user["id"]] = _youtube_active.get(user["id"], 0) + 1
+
+    try:
+        # Charged only after the URL is validated; refunded if the download fails.
+        _billing_user_id = _debit_user_credits(user, "/videos/youtube")
+    except HTTPException:
+        _release_youtube_slot(user["id"])
+        raise
+
     video_id = uuid.uuid4().hex
     target_path = DATA_DIR / f"video_{video_id}.mp4"
 
+    video_store.register_video(video_id, user["id"], target_path.name)
     with _videos_lock:
         _videos[video_id] = VideoEntry(path=target_path, status="processing")
 
     def job() -> None:
         try:
-            _download_youtube_video(url=url, out_path=target_path)
+            # Server-wide cap: extra imports wait here (still "processing").
+            with _YOUTUBE_DOWNLOAD_SLOTS:
+                _download_youtube_video(url=url, out_path=target_path)
             with _videos_lock:
                 current = _videos.get(video_id)
                 if current:
                     current.status = "ready"
                     current.error = None
-            # Cleanup old files to stay within MAX_DATA_FILES limit
-            _cleanup_old_files()
+            _cleanup_videos()
         except HTTPException as exc:
+            _refund_user_credits(_billing_user_id, "/videos/youtube")
             with _videos_lock:
                 current = _videos.get(video_id)
                 if current:
                     current.status = "error"
                     current.error = str(exc.detail)
         except Exception as exc:
+            _refund_user_credits(_billing_user_id, "/videos/youtube")
             with _videos_lock:
                 current = _videos.get(video_id)
                 if current:
                     current.status = "error"
-                    current.error = str(exc)
+                    # The technical detail (yt-dlp output) goes to the log only.
+                    current.error = "Falha ao baixar o vídeo do YouTube. Tente novamente mais tarde."
             logger.error(
                 "youtube download failed (video_id=%s): %s",
                 video_id,
                 exc,
                 exc_info=True,
             )
+        finally:
+            _release_youtube_slot(user["id"])
 
     background_tasks.add_task(job)
     return {"video_id": video_id, "status": "processing"}
@@ -2265,6 +2226,7 @@ async def smart_text(
     request: Request,
     background_tasks: BackgroundTasks,
     video_id: str,
+    user: RequireGemini,
     timestamp: str | None = None,
     t: float | None = None,
     model: str = DEFAULT_GEMINI_MODEL,
@@ -2274,24 +2236,13 @@ async def smart_text(
         # Legacy aliases (retrocompatibilidade)
     x_google_api_key: str | None = Header(default=None, alias="X-Google-Api-Key"),
     ):
-    # Check AI permission based on model provider
-    authorization = request.headers.get("authorization")
-    _check_ai_permission(authorization, "gemini")
-
-    # ── Credit debit (before AI call) ──
-    _billing_user_id = _debit_user_credits(authorization, "/smart-text")
-
-    with _videos_lock:
-        entry = _videos.get(video_id)
-        if not entry:
-            entry = _restore_video_entry_if_missing(video_id)
-        if not entry:
-            raise HTTPException(status_code=404, detail="Vídeo não encontrado")
-        if entry.status != "ready":
-            raise HTTPException(
-                status_code=409, detail=entry.error or "Vídeo não está pronto"
-            )
-        source_path = entry.path
+    model = _resolve_model(model, user)
+    entry = _get_owned_entry(video_id, user)
+    if entry.status != "ready":
+        raise HTTPException(
+            status_code=409, detail=entry.error or "Vídeo não está pronto"
+        )
+    source_path = entry.path
 
     gemini_header = x_gemini_key or x_google_api_key
     if timestamp is None:
@@ -2310,6 +2261,10 @@ async def smart_text(
 
     # Default: Use Gemini
     api_key = _get_api_key(gemini_header)
+
+    # ── Credit debit: after every validation, right before the AI work ──
+    _billing_user_id = _debit_user_credits(user, "/smart-text")
+
     clip_key = f"{int(ts_seconds)}:{int(GEMINI_CLIP_SECONDS)}"
     with _videos_lock:
         cached = entry.clip_cache.get(clip_key)
@@ -2338,6 +2293,7 @@ async def smart_text(
                 if current and current.status == "ready":
                     current.clip_cache[clip_key] = cached
         except HTTPException:
+            _refund_user_credits(_billing_user_id, "/smart-text")
             raise
         except Exception as exc:
             _refund_user_credits(_billing_user_id, "/smart-text")
@@ -2576,6 +2532,7 @@ async def smart_text(
 
 @app.post("/export")
 async def export_documentation(
+    user: CurrentAuthorizedUser,
     steps: str = Form(...),
     images: list[UploadFile] = File(default=[]),
     image_name_prefix: str | None = Form(default=None),
@@ -2589,6 +2546,7 @@ async def export_documentation(
             status_code=400,
             detail="Invalid output_format. Use markdown, html, docx, pdf, or plain.",
         )
+    _require_export_permission(user, fmt)
 
     prefix = _sanitize_image_prefix(image_name_prefix)
 
@@ -2738,18 +2696,10 @@ async def export_documentation(
 async def enhance_document(
     request: Request,
     background_tasks: BackgroundTasks,
-    user: CurrentAuthorizedUser,
+    user: RequireGemini,
     x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
     x_google_api_key: str | None = Header(default=None, alias="X-Google-Api-Key"),
 ):
-    # Check Gemini permission
-    _check_ai_permission(request.headers.get("authorization"), "gemini")
-
-    # ── Credit debit (before AI call) ──
-    _billing_user_id = _debit_user_credits(
-        request.headers.get("authorization"), "/enhance-document"
-    )
-
     """
     Transforma passos capturados em documento profissional estruturado usando Gemini.
 
@@ -2825,6 +2775,9 @@ async def enhance_document(
         else:
             raise HTTPException(status_code=400, detail=f"Passo {i + 1} inválido")
 
+    # ── Credit debit: after validation, right before the AI call ──
+    _billing_user_id = _debit_user_credits(user, "/enhance-document")
+
     # Call enhancement function (Gemini)
     try:
         enhanced_markdown = await _run_blocking(
@@ -2847,7 +2800,7 @@ async def enhance_document(
         _refund_user_credits(_billing_user_id, "/enhance-document")
         logger.error("Erro ao gerar documento com Gemini: %s", exc, exc_info=True)
         raise HTTPException(
-            status_code=500, detail=f"Erro ao gerar documento: {str(exc)[:200]}"
+            status_code=500, detail="Erro ao gerar documento. Tente novamente; se o erro continuar, contate o suporte."
         ) from exc
 
     # Log Gemini usage for enhance_document
@@ -2913,6 +2866,7 @@ async def markdown_to_docx_endpoint(
     if not markdown:
         raise HTTPException(status_code=400, detail="O markdown está vazio.")
 
+    _require_export_permission(user, "docx")
     title = (body.get("title") or "documento_profissional").strip()
     filename = f"{_safe_filename(title, 'documento_profissional')}.docx"
 
@@ -2993,7 +2947,7 @@ async def markdown_to_docx_endpoint(
         logger.error("Erro ao converter markdown para docx: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Erro ao exportar: {str(exc)[:200]}",
+            detail="Erro ao exportar. Tente novamente; se o erro continuar, contate o suporte.",
         ) from exc
 
     headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
@@ -3010,7 +2964,7 @@ async def markdown_to_docx_endpoint(
 
 
 @app.post("/markdown-to-pdf")
-async def markdown_to_pdf_endpoint(request: Request):
+async def markdown_to_pdf_endpoint(request: Request, user: CurrentAuthorizedUser):
     """
     Converte markdown em ficheiro .pdf.
     Body JSON: { "markdown": "...", "title": "opcional" }.
@@ -3030,6 +2984,7 @@ async def markdown_to_pdf_endpoint(request: Request):
     if not markdown:
         raise HTTPException(status_code=400, detail="O markdown está vazio.")
 
+    _require_export_permission(user, "pdf")
     title = (body.get("title") or "documento").strip()
     filename = f"{_safe_filename(title, 'documento')}.pdf"
 
@@ -3051,7 +3006,7 @@ async def markdown_to_pdf_endpoint(request: Request):
         logger.error("Erro ao converter markdown para pdf: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Erro ao exportar PDF: {str(exc)[:200]}",
+            detail="Erro ao exportar PDF. Tente novamente; se o erro continuar, contate o suporte.",
         ) from exc
 
     headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
@@ -3068,7 +3023,7 @@ async def markdown_to_pdf_endpoint(request: Request):
 
 
 @app.post("/markdown-to-html")
-async def markdown_to_html_endpoint(request: Request):
+async def markdown_to_html_endpoint(request: Request, user: CurrentAuthorizedUser):
     """
     Converte markdown em ficheiro .html (capa, sumário, callouts, rodapé).
     Body JSON: { "markdown": "...", "title": "opcional", "subtitle": "opcional", "image_map": "opcional" }.
@@ -3095,6 +3050,7 @@ async def markdown_to_html_endpoint(request: Request):
     title = (body.get("title") or "Documento").strip()
     subtitle = (body.get("subtitle") or "Documentação Técnica").strip()
     filename = f"{_safe_filename(title, 'Documento')}.html"
+    _require_export_permission(user, "html")
     image_map = body.get("image_map") or {}
 
     try:
@@ -3109,7 +3065,7 @@ async def markdown_to_html_endpoint(request: Request):
     except Exception as exc:
         logger.error("Erro ao converter markdown para html: %s", exc, exc_info=True)
         raise HTTPException(
-            status_code=500, detail=f"Erro ao converter: {str(exc)[:200]}"
+            status_code=500, detail="Erro ao converter. Tente novamente; se o erro continuar, contate o suporte."
         ) from exc
 
     html_bytes = html_doc.encode("utf-8")
@@ -3125,6 +3081,7 @@ async def markdown_to_html_endpoint(request: Request):
 async def describe_gif(
     request: Request,
     background_tasks: BackgroundTasks,
+    user: RequireGemini,
     file: UploadFile = File(...),
     document_context: str | None = Form(default=None),
     document_title: str | None = Form(default=None),
@@ -3138,28 +3095,15 @@ async def describe_gif(
     opcionais.  A chave da API vem do header X-Gemini-Key ou da configuração do
     backend.  Resposta: {"description": "..."}
     """
-    # Check Gemini permission
-    _check_ai_permission(request.headers.get("authorization"), "gemini")
-
-    # ── Credit debit (before AI call) ──
-    _billing_user_id = _debit_user_credits(
-        request.headers.get("authorization"), "/describe-gif"
-    )
-
-    """
-    Analisa um GIF e devolve uma legenda/instrução de passo (Passo X) gerada pela IA Gemini.
-
-    Multipart: file (GIF obrigatório), document_context (opcional), document_title (opcional).
-    Header: X-Gemini-Api-Key (ou configuração no .env do backend).
-    Resposta: { "description": "..." }
-    """
     if not file.filename or not file.filename.lower().endswith((".gif",)):
         raise HTTPException(
             status_code=400,
             detail="Envie um arquivo GIF (extensão .gif).",
         )
 
-    gif_bytes = await file.read()
+    # Read at most one byte past the limit: an oversized upload is rejected
+    # without loading the whole file into memory.
+    gif_bytes = await file.read(MAX_GIF_BYTES + 1)
     if len(gif_bytes) > MAX_GIF_BYTES:
         raise HTTPException(
             status_code=413,
@@ -3169,6 +3113,11 @@ async def describe_gif(
         raise HTTPException(status_code=400, detail="Arquivo GIF inválido ou vazio.")
 
     api_key = _get_api_key(x_gemini_key or x_google_api_key)
+
+    model = _resolve_model(model, user)
+
+    # ── Credit debit: after validation, right before the AI call ──
+    _billing_user_id = _debit_user_credits(user, "/describe-gif")
 
     def work() -> str:
         return _describe_gif_with_gemini(
@@ -3189,7 +3138,7 @@ async def describe_gif(
         logger.error("describe-gif failed: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Falha ao analisar GIF com Gemini: {str(exc)[:200]}",
+            detail="Falha ao analisar GIF com Gemini. Tente novamente; se o erro continuar, contate o suporte.",
         ) from exc
 
     # Log Gemini usage for describe-gif
@@ -3212,6 +3161,7 @@ async def describe_gif(
 async def format_and_export(
     request: Request,
     background_tasks: BackgroundTasks,
+    user: RequireGemini,
     file: UploadFile | None = File(default=None),
     markdown: str | None = Form(default=None),
     output_format: str = Form(default="docx"),
@@ -3220,22 +3170,8 @@ async def format_and_export(
 ):
     """Formata um documento no template passo a passo e exporta em .docx ou .pdf.
 
-    Form: file (.md/.docx/.pdf) ou markdown, mais output_format (docx | pdf).
-    """
-    # Check Gemini permission
-    _check_ai_permission(request.headers.get("authorization"), "gemini")
-
-    # ── Credit debit (before AI call) ──
-    _billing_user_id = _debit_user_credits(
-        request.headers.get("authorization"), "/format-and-export"
-    )
-
-    """
-    Lê documento (upload .md/.docx/.pdf ou texto markdown), formata via Gemini
-    segundo o template passo a passo e devolve ficheiro .docx ou .pdf.
-
-    Form: file (opcional), markdown (opcional), output_format (docx | pdf).
-    Pelo menos um de file ou markdown é obrigatório.
+    Form: file (.md/.docx/.pdf) ou markdown, mais output_format (docx | pdf);
+    pelo menos um de file ou markdown é obrigatório.
     """
     from app.services.document_loader import extract_text_from_document
     from app.services.enhance import format_document_like_template
@@ -3247,6 +3183,7 @@ async def format_and_export(
             status_code=400,
             detail="output_format deve ser 'docx' ou 'pdf'.",
         )
+    _require_export_permission(user, fmt)
 
     # Extrair texto (ficheiro ou markdown)
     try:
@@ -3264,6 +3201,9 @@ async def format_and_export(
 
     # Formatar com Gemini (template passo a passo)
     api_key = _get_api_key(x_gemini_key or x_google_api_key)
+
+    # ── Credit debit: after validation, right before the AI call ──
+    _billing_user_id = _debit_user_credits(user, "/format-and-export")
     try:
         formatted_md = await _run_blocking(
             format_document_like_template,
@@ -3278,10 +3218,11 @@ async def format_and_export(
         logger.error("Erro ao formatar documento com Gemini: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Erro ao formatar documento: {str(exc)[:200]}",
+            detail="Erro ao formatar documento. Tente novamente; se o erro continuar, contate o suporte.",
         ) from exc
 
     if not formatted_md or not formatted_md.strip():
+        _refund_user_credits(_billing_user_id, "/format-and-export")
         raise HTTPException(
             status_code=500,
             detail="Gemini devolveu resposta vazia.",
@@ -3313,12 +3254,15 @@ async def format_and_export(
             filename = "manual.pdf"
             media_type = "application/pdf"
     except RuntimeError as exc:
+        # The user gets no file, so the charge for this request is returned.
+        _refund_user_credits(_billing_user_id, "/format-and-export")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
+        _refund_user_credits(_billing_user_id, "/format-and-export")
         logger.error("Erro ao exportar documento: %s", exc, exc_info=True)
         raise HTTPException(
             status_code=500,
-            detail=f"Erro ao exportar: {str(exc)[:200]}",
+            detail="Erro ao exportar. Tente novamente; se o erro continuar, contate o suporte.",
         ) from exc
 
     headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
@@ -3338,6 +3282,7 @@ async def format_and_export(
 async def generate_documentation(
     request: Request,
     background_tasks: BackgroundTasks,
+    user: RequireGemini,
     model: str = DEFAULT_GEMINI_MODEL,
     x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
     x_google_api_key: str | None = Header(default=None, alias="X-Google-Api-Key"),
@@ -3346,29 +3291,9 @@ async def generate_documentation(
 
     Body JSON: title, steps (lista de {"description", "has_image"}) e
     output_format ("json" | "markdown" | "docx").
-    """
-    # Check Gemini permission
-    _check_ai_permission(request.headers.get("authorization"), "gemini")
 
-    # ── Credit debit (before AI call) ──
-    _billing_user_id = _debit_user_credits(
-        request.headers.get("authorization"), "/generate-documentation"
-    )
-
-    """
-    Gera documentação técnica estruturada a partir de passos capturados.
-
-    Body JSON:
-    {
-        "title": "Título do Documento",
-        "steps": [{"description": "...", "has_image": true}],
-        "output_format": "json" | "markdown" | "docx"
-    }
-
-    Retorna:
-    - JSON: Objeto estruturado com visao_geral, passos, avisos, checklist, troubleshooting
-    - Markdown: Documento formatado em Markdown
-    - DOCX: Arquivo .docx para download
+    Retorna JSON estruturado (visao_geral, passos, avisos, checklist,
+    troubleshooting), Markdown ou um arquivo .docx para download.
     """
     from app.services.enhance import generate_structured_documentation
     from app.services.export_from_markdown import structured_json_to_docx
@@ -3387,6 +3312,10 @@ async def generate_documentation(
     # ── Template support ──
     template_id = body.get("template_id")
     template_metadata = body.get("template_metadata") or {}
+    if template_id:
+        from app.admin.template_service import check_template_permission
+
+        check_template_permission(user, template_id)
     logger.info(
         "[generate-documentation] template_id=%r, output_format=%s",
         template_id,
@@ -3437,9 +3366,16 @@ async def generate_documentation(
             status_code=400,
             detail="output_format deve ser 'json', 'markdown' ou 'docx'.",
         )
+    if output_format == "docx":
+        _require_export_permission(user, "docx")
 
     # Get API key
     api_key = _get_api_key(x_gemini_key or x_google_api_key)
+
+    model = _resolve_model(model, user)
+
+    # ── Credit debit: after validation, right before the AI call ──
+    _billing_user_id = _debit_user_credits(user, "/generate-documentation")
 
     # Generate structured documentation
     def work() -> dict:
@@ -3460,7 +3396,7 @@ async def generate_documentation(
         _refund_user_credits(_billing_user_id, "/generate-documentation")
         logger.error("Erro ao gerar documentação estruturada: %s", exc, exc_info=True)
         raise HTTPException(
-            status_code=500, detail=f"Erro ao gerar documentação: {str(exc)[:200]}"
+            status_code=500, detail="Erro ao gerar documentação. Tente novamente; se o erro continuar, contate o suporte."
         ) from exc
 
     # Log Gemini usage for generate-documentation
@@ -3580,7 +3516,7 @@ async def generate_documentation(
     except Exception as exc:
         logger.error("Erro ao converter para DOCX: %s", exc, exc_info=True)
         raise HTTPException(
-            status_code=500, detail=f"Erro ao exportar DOCX: {str(exc)[:200]}"
+            status_code=500, detail="Erro ao exportar DOCX. Tente novamente; se o erro continuar, contate o suporte."
         ) from exc
 
     filename = f"{_safe_filename(title, 'documentacao')}.docx"

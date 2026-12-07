@@ -25,6 +25,8 @@ from agents.step_extractor import (
     StepOutput,
     extract_steps,
 )
+from app.auth.deps import RequireGemini
+from app.billing.service import charge_endpoint, refund_endpoint
 
 logger = logging.getLogger("clipbuilder.agents.router")
 
@@ -65,7 +67,7 @@ class ExtractStepsRequest(BaseModel):
         default=None,
         description=(
             "Optional model identifier that overrides the default "
-            "(e.g. 'openai:gpt-4o' or 'google-gla:gemini-1.5-flash')."
+            "(e.g. 'openai:gpt-4o' or 'google:gemini-2.5-flash')."
         ),
     )
 
@@ -99,6 +101,7 @@ class ExtractStepsResponse(BaseModel):
 )
 async def extract_steps_endpoint(
     body: ExtractStepsRequest,
+    user: RequireGemini,
 ) -> ExtractStepsResponse:
     """Run the step-extractor agent and return structured steps.
 
@@ -126,6 +129,12 @@ async def extract_steps_endpoint(
         language=body.language,
     )
 
+    # Only admins may switch models: credits cost the same for any model.
+    model_override = body.model_override if user.get("role") == "admin" else None
+
+    # Charged after validation; refunded if the model call fails.
+    billing_user_id = charge_endpoint(user, "/agents/extract-steps")
+
     # NOTE: model_override flows through to extract_steps() → agent.override(),
     # which is the correct PydanticAI pattern for per-request model switching.
     try:
@@ -133,13 +142,14 @@ async def extract_steps_endpoint(
             transcript=body.transcript,
             frame_descriptions=body.frame_descriptions,
             deps=deps,
-            model_override=body.model_override,
+            model_override=model_override,
         )
     except Exception as exc:
+        refund_endpoint(billing_user_id, "/agents/extract-steps")
         logger.exception("Step extraction failed: %s", exc)
         raise HTTPException(
             status_code=502,
-            detail=f"Step extraction failed: {exc}",
+            detail="Step extraction failed",
         ) from exc
 
     return ExtractStepsResponse(steps=steps, count=len(steps))
